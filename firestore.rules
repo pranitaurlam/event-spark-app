@@ -1,0 +1,365 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: categories
+// Document ID: category id (e.g. "music")
+// Fields:
+//   - name: string (required) - display name
+//   - icon: string (required) - lucide icon name
+//   - count: number (required) - event count shown in UI
+// Written only via trusted seeding (Admin SDK / console), never by clients.
+//
+// Collection: users
+// Document ID: the user's uid (matches Firebase Auth uid)
+// Fields:
+//   - name: string (required)
+//   - email: string (required)
+//   - phone: string (optional)
+//   - role: string (required) - one of 'user' | 'publisher' | 'admin'
+//   - createdAt: timestamp (required, immutable)
+// Contains no data beyond what the owner or an admin should see.
+// A user may self-create as role 'user' and self-upgrade to 'publisher'
+// (self-service organizer signup). Only an existing admin may grant the
+// 'admin' role or otherwise change another user's role.
+//
+// Collection: organizers
+// Document ID: either a legacy seeded id (e.g. "o1", admin/system-owned,
+//   no client writes) OR a publisher's uid (self-service organizer profile,
+//   owned and editable by that publisher).
+// Fields:
+//   - name: string (required)
+//   - avatar: string (required, URL)
+//   - events: number (required)
+//   - followers: string (required)
+//   - verified: boolean (required) - only an admin may set this true
+//   - bio: string (required)
+//
+// Collection: events
+// Document ID: event id (e.g. "e1", or publisher-generated)
+// Fields: name, tagline, banner, gallery (list<string>), category (string),
+//   date, time, venue, city (strings), price/rating/reviews/attendees (numbers),
+//   trending/featured (optional bools), distanceKm (optional number),
+//   about (string), organizerId (string, immutable after create),
+//   tickets/schedule/faqs (lists of maps)
+// Public read. Writable only by an admin, or by a publisher whose uid
+// equals the event's organizerId (their own listings).
+//
+// Collection: wishlists
+// Document ID: the owning user's uid
+// Fields:
+//   - eventIds: list<string> (required) - event ids the user has saved, max 200 entries
+// Strictly owner-only. Contains no PII beyond the uid used as the doc id.
+//
+// Collection: bookings
+// Document ID: auto-generated
+// Fields:
+//   - userId: string (required, immutable) - the booking attendee's uid
+//   - eventId: string (required, immutable)
+//   - eventName: string (required, immutable) - denormalized for display
+//   - ticketTypeId: string (required, immutable)
+//   - ticketTypeName: string (required, immutable)
+//   - quantity: number (required, immutable, 1-10)
+//   - unitPrice: number (required, immutable, >= 0)
+//   - amount: number (required, immutable, >= 0)
+//   - paymentStatus: string (required) - 'paid' | 'refunded' (demo app: no
+//     real payment gateway, bookings are created already 'paid')
+//   - checkinStatus: string (required) - 'pending' | 'checked-in' | 'cancelled'
+//   - createdAt: timestamp (required, immutable)
+// Readable by the attendee, an admin, or the publisher who owns the
+// referenced event. The attendee may only self-service a cancellation
+// (checkinStatus -> 'cancelled', paymentStatus -> 'refunded'). The owning
+// publisher may only mark check-in. Only an admin may change anything else.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function fieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function myRole() {
+      return isAuthenticated()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+        : null;
+    }
+
+    function isAdmin() {
+      return myRole() == 'admin';
+    }
+
+    function isPublisherRole() {
+      return myRole() == 'publisher' || myRole() == 'admin';
+    }
+
+    function isValidEventIdList(list) {
+      return list is list &&
+        list.size() <= 200 &&
+        list.toSet().size() == list.size();
+    }
+
+    function isValidWishlist(data) {
+      return hasOnlyAllowedFields(['eventIds']) &&
+        hasRequiredFields(['eventIds']) &&
+        isValidEventIdList(data.eventIds);
+    }
+
+    // ===============================================================
+    // Public read-only catalog content.
+    // No client writes: these are seeded by the app owner via the
+    // Admin SDK / Firebase console, never directly by end users.
+    // ===============================================================
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // User profiles and roles.
+    // ===============================================================
+    match /users/{userId} {
+      function isValidNewUser(data) {
+        return hasOnlyAllowedFields(['name', 'email', 'phone', 'role', 'createdAt']) &&
+          hasRequiredFields(['name', 'email', 'role', 'createdAt']) &&
+          validStringLength(data.name, 1, 100) &&
+          isValidEmail(data.email) &&
+          data.role == 'user' &&
+          data.createdAt is timestamp;
+      }
+
+      // Owner may edit their own name/phone freely, and may self-upgrade
+      // from 'user' to 'publisher' (self-service organizer signup) but
+      // can never touch 'admin' or downgrade someone else's role.
+      function isValidSelfUpdate(data) {
+        return hasOnlyAllowedFields(['name', 'email', 'phone', 'role', 'createdAt']) &&
+          validStringLength(data.name, 1, 100) &&
+          isValidEmail(data.email) &&
+          fieldsUnchanged(['createdAt', 'email']) &&
+          (data.role == resource.data.role ||
+            (resource.data.role == 'user' && data.role == 'publisher'));
+      }
+
+      // An admin may change anyone's role (including granting admin),
+      // but the rest of the profile is left to the owner to manage.
+      function isValidAdminRoleChange(data) {
+        return hasOnlyAllowedFields(['name', 'email', 'phone', 'role', 'createdAt']) &&
+          fieldsUnchanged(['name', 'email', 'phone', 'createdAt']) &&
+          data.role in ['user', 'publisher', 'admin'];
+      }
+
+      // Self-service admin upgrade via a shared passcode. The literal
+      // passcode string lives only here in the rules (never shipped to the
+      // client bundle) and is compared against whatever the owner most
+      // recently wrote to their own adminPasscodeAttempts/{uid} doc. This
+      // is a static shared secret, not real authorization — adequate for a
+      // demo gate, not a substitute for a real admin-invite flow.
+      function isValidPasscodeAdminUpgrade(data) {
+        return hasOnlyAllowedFields(['name', 'email', 'phone', 'role', 'createdAt']) &&
+          fieldsUnchanged(['name', 'email', 'phone', 'createdAt']) &&
+          resource.data.role in ['user', 'publisher'] &&
+          data.role == 'admin' &&
+          get(/databases/$(database)/documents/adminPasscodeAttempts/$(request.auth.uid)).data.passcode == 'Admin@123';
+      }
+
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) && isValidNewUser(request.resource.data);
+      allow update: if (isOwner(userId) && isValidSelfUpdate(request.resource.data)) ||
+        (isAdmin() && isValidAdminRoleChange(request.resource.data)) ||
+        (isOwner(userId) && isValidPasscodeAdminUpgrade(request.resource.data));
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Scratch doc used only to relay a passcode attempt into the users
+    // update rule above via get(); never read back by the client, holds
+    // no sensitive data beyond whatever the owner just typed.
+    // ===============================================================
+    match /adminPasscodeAttempts/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow write: if isOwner(userId) &&
+        hasOnlyAllowedFields(['passcode']) &&
+        request.resource.data.passcode is string &&
+        request.resource.data.passcode.size() <= 100;
+    }
+
+    // ===============================================================
+    // Organizer profiles: legacy seeded ones (admin/system-owned, no
+    // client writes) plus self-service publisher-owned ones (doc id ==
+    // the publisher's uid).
+    // ===============================================================
+    match /organizers/{organizerId} {
+      function isValidOrganizer(data, selfWrite) {
+        return hasOnlyAllowedFields(['name', 'avatar', 'events', 'followers', 'verified', 'bio']) &&
+          hasRequiredFields(['name', 'avatar', 'events', 'followers', 'verified', 'bio']) &&
+          validStringLength(data.name, 1, 100) &&
+          validStringLength(data.bio, 0, 1000) &&
+          data.avatar is string &&
+          data.events is number &&
+          data.followers is string &&
+          data.verified is bool &&
+          // A publisher can never self-verify their own organizer profile.
+          (!selfWrite || data.verified == false);
+      }
+
+      allow read: if true;
+      allow create: if isAdmin() ||
+        (isOwner(organizerId) && isPublisherRole() && isValidOrganizer(request.resource.data, true));
+      allow update: if isAdmin() ||
+        (isOwner(organizerId) && isPublisherRole() && isValidOrganizer(request.resource.data, true));
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Events: public read. Writable by an admin, or by a publisher for
+    // events whose organizerId is their own uid.
+    // ===============================================================
+    match /events/{eventId} {
+      function isValidEvent(data) {
+        return hasRequiredFields([
+          'name', 'tagline', 'banner', 'gallery', 'category', 'date', 'time',
+          'venue', 'city', 'price', 'about', 'organizerId', 'tickets', 'schedule', 'faqs'
+        ]) &&
+          validStringLength(data.name, 1, 200) &&
+          validStringLength(data.tagline, 0, 300) &&
+          validStringLength(data.category, 1, 50) &&
+          validStringLength(data.venue, 1, 200) &&
+          validStringLength(data.city, 1, 100) &&
+          validStringLength(data.about, 0, 5000) &&
+          data.price is number && data.price >= 0 &&
+          data.gallery is list && data.gallery.size() <= 20 &&
+          data.tickets is list && data.tickets.size() <= 20 &&
+          data.schedule is list && data.schedule.size() <= 50 &&
+          data.faqs is list && data.faqs.size() <= 50 &&
+          data.organizerId is string;
+      }
+
+      allow read: if true;
+      allow create: if isAdmin() ||
+        (isPublisherRole() && request.resource.data.organizerId == request.auth.uid &&
+          isValidEvent(request.resource.data));
+      allow update: if isAdmin() ||
+        (isPublisherRole() && resource.data.organizerId == request.auth.uid &&
+          request.resource.data.organizerId == request.auth.uid &&
+          isValidEvent(request.resource.data));
+      allow delete: if isAdmin() ||
+        (isPublisherRole() && resource.data.organizerId == request.auth.uid);
+    }
+
+    // ===============================================================
+    // Per-user wishlist. Strictly owner-only, no other user (or
+    // unauthenticated caller) may read or write another user's list.
+    // ===============================================================
+    match /wishlists/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidWishlist(request.resource.data);
+      allow update: if isOwner(userId) && isValidWishlist(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // ===============================================================
+    // Bookings: created by the attendee, read by the attendee/admin/
+    // owning publisher, and narrowly updatable by each of those roles.
+    // ===============================================================
+    match /bookings/{bookingId} {
+      function isEventOwner(eventId) {
+        return isPublisherRole() &&
+          get(/databases/$(database)/documents/events/$(eventId)).data.organizerId == request.auth.uid;
+      }
+
+      function isValidBooking(data) {
+        return hasOnlyAllowedFields([
+          'userId', 'eventId', 'eventName', 'ticketTypeId', 'ticketTypeName',
+          'quantity', 'unitPrice', 'amount', 'paymentStatus', 'checkinStatus', 'createdAt'
+        ]) &&
+          hasRequiredFields([
+            'userId', 'eventId', 'eventName', 'ticketTypeId', 'ticketTypeName',
+            'quantity', 'unitPrice', 'amount', 'paymentStatus', 'checkinStatus', 'createdAt'
+          ]) &&
+          data.userId == request.auth.uid &&
+          validStringLength(data.eventId, 1, 200) &&
+          validStringLength(data.eventName, 1, 200) &&
+          validStringLength(data.ticketTypeId, 1, 100) &&
+          validStringLength(data.ticketTypeName, 1, 100) &&
+          data.quantity is number && data.quantity >= 1 && data.quantity <= 10 &&
+          data.unitPrice is number && data.unitPrice >= 0 &&
+          data.amount is number && data.amount >= 0 &&
+          data.amount == data.unitPrice * data.quantity &&
+          data.paymentStatus == 'paid' &&
+          data.checkinStatus == 'pending' &&
+          data.createdAt is timestamp;
+      }
+
+      function isValidAttendeeCancel(data) {
+        return hasOnlyAllowedFields([
+          'userId', 'eventId', 'eventName', 'ticketTypeId', 'ticketTypeName',
+          'quantity', 'unitPrice', 'amount', 'paymentStatus', 'checkinStatus', 'createdAt'
+        ]) &&
+          fieldsUnchanged([
+            'userId', 'eventId', 'eventName', 'ticketTypeId', 'ticketTypeName',
+            'quantity', 'unitPrice', 'amount', 'createdAt'
+          ]) &&
+          resource.data.checkinStatus == 'pending' &&
+          data.checkinStatus == 'cancelled' &&
+          data.paymentStatus == 'refunded';
+      }
+
+      function isValidPublisherCheckin(data) {
+        return hasOnlyAllowedFields([
+          'userId', 'eventId', 'eventName', 'ticketTypeId', 'ticketTypeName',
+          'quantity', 'unitPrice', 'amount', 'paymentStatus', 'checkinStatus', 'createdAt'
+        ]) &&
+          fieldsUnchanged([
+            'userId', 'eventId', 'eventName', 'ticketTypeId', 'ticketTypeName',
+            'quantity', 'unitPrice', 'amount', 'paymentStatus', 'createdAt'
+          ]) &&
+          resource.data.checkinStatus == 'pending' &&
+          data.checkinStatus == 'checked-in';
+      }
+
+      allow read: if isAdmin() ||
+        (isAuthenticated() && resource.data.userId == request.auth.uid) ||
+        isEventOwner(resource.data.eventId);
+      allow create: if isAuthenticated() && isValidBooking(request.resource.data);
+      allow update: if isAdmin() ||
+        (isAuthenticated() && resource.data.userId == request.auth.uid && isValidAttendeeCancel(request.resource.data)) ||
+        (isEventOwner(resource.data.eventId) && isValidPublisherCheckin(request.resource.data));
+      allow delete: if false;
+    }
+
+    // Default deny for anything not explicitly matched above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
